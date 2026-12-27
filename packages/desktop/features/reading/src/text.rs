@@ -1,14 +1,24 @@
 //! Splitting a reply into paragraphs, and putting translated paragraphs back among the ones
 //! that stay as written (code fences, and text already in the reading language).
 
+/// The letters a language is written in, by which text already in it is told apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Script {
+    Hebrew,
+    Arabic,
+    Cyrillic,
+    Greek,
+    Latin,
+}
+
 use std::hash::{Hash, Hasher};
 
 /// One block of a reply: lines with no blank line between them, or a whole code fence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Para<'a> {
     pub text: &'a str,
-    /// Whether it is prose in another language, worth sending to the translator.
-    pub send: bool,
+    /// Whether it is prose (not code, and no longer growing), worth sending to a translator.
+    pub prose: bool,
 }
 
 pub fn hash(text: &str) -> u64 {
@@ -22,27 +32,33 @@ fn is_fence(line: &str) -> bool {
     line.len() - t.len() <= 3 && (t.starts_with("```") || t.starts_with("~~~"))
 }
 
-fn is_hebrew_char(c: char) -> bool {
-    ('\u{0590}'..='\u{05ff}').contains(&c)
+fn in_script(c: char, script: Script) -> bool {
+    match script {
+        Script::Hebrew => ('\u{0590}'..='\u{05ff}').contains(&c),
+        Script::Arabic => ('\u{0600}'..='\u{06ff}').contains(&c) || ('\u{0750}'..='\u{077f}').contains(&c),
+        Script::Cyrillic => ('\u{0400}'..='\u{04ff}').contains(&c),
+        Script::Greek => ('\u{0370}'..='\u{03ff}').contains(&c) || ('\u{1f00}'..='\u{1fff}').contains(&c),
+        Script::Latin => c.is_ascii_alphabetic() || ('\u{00c0}'..='\u{024f}').contains(&c),
+    }
 }
 
-/// Mostly Hebrew already: at least 6 Hebrew letters for every 10 Latin ones.
-pub fn is_hebrew(text: &str) -> bool {
-    let (mut he, mut latin) = (0usize, 0usize);
+/// Mostly in `script` already: at least 6 of its letters for every 10 other letters.
+pub fn mostly(text: &str, script: Script) -> bool {
+    let (mut own, mut other) = (0usize, 0usize);
     for c in text.chars() {
-        if is_hebrew_char(c) {
-            he += 1;
-        } else if c.is_ascii_alphabetic() {
-            latin += 1;
+        if in_script(c, script) {
+            own += 1;
+        } else if c.is_alphabetic() {
+            other += 1;
         }
     }
-    he > 0 && he * 10 >= latin * 6
+    own > 0 && own * 10 >= other * 6
 }
 
 fn has_word(text: &str) -> bool {
     let mut run = 0;
     for c in text.chars() {
-        if c.is_ascii_alphabetic() {
+        if c.is_alphabetic() {
             run += 1;
             if run >= 2 {
                 return true;
@@ -100,7 +116,7 @@ pub fn split(text: &str, open_tail: bool) -> Vec<Para<'_>> {
         .map(|(i, &(s, e, code))| {
             let t = text[s..e].trim_end_matches(['\n', '\r']);
             let closed = !(open_tail && i == last);
-            Para { text: t, send: closed && !code && !is_hebrew(t) && has_word(t) }
+            Para { text: t, prose: closed && !code && has_word(t) }
         })
         .collect()
 }

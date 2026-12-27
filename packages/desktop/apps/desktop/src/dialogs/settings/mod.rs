@@ -346,10 +346,12 @@ impl SettingsHost for App {
                 let in_server_group = !in_about_group && id == pairing;
                 PluginPageMeta { id, title, icon, in_about_group, in_server_group }
             })
+            .chain([PluginPageMeta { id: crate::surfaces::reading::PAGE.to_owned(), title: "Reading language".to_owned(), icon: (&rune_theme_opencode::icons::GLOBE).into(), in_about_group: false, in_server_group: false }])
             .collect()
     }
 
     fn plugin_page_view(&self, p: &Pal, id: &str) -> Option<(String, String, El, Option<El>)> {
+        if id == crate::surfaces::reading::PAGE { return Some(crate::surfaces::reading::settings_page(self, p)); }
         split::plugin_page_view(self, p, id)
     }
 

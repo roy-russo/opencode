@@ -14,6 +14,61 @@ pub mod text;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use text::Script;
+
+/// A language replies can be read in: its place in [`LANGS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Lang(pub u8);
+
+pub struct LangInfo {
+    /// Its English name, as the translator is told it, and as its file on disk is named.
+    pub name: &'static str,
+    /// Its name in itself, as the reader chooses it.
+    pub own: &'static str,
+    pub script: Script,
+}
+
+/// The languages on offer. They are kept on disk by name, so entries can be added anywhere.
+pub const LANGS: &[LangInfo] = &[
+    LangInfo { name: "Hebrew", own: "עברית", script: Script::Hebrew },
+    LangInfo { name: "English", own: "English", script: Script::Latin },
+    LangInfo { name: "Arabic", own: "العربية", script: Script::Arabic },
+    LangInfo { name: "Russian", own: "Русский", script: Script::Cyrillic },
+    LangInfo { name: "Greek", own: "Ελληνικά", script: Script::Greek },
+    LangInfo { name: "French", own: "Français", script: Script::Latin },
+    LangInfo { name: "Spanish", own: "Español", script: Script::Latin },
+    LangInfo { name: "German", own: "Deutsch", script: Script::Latin },
+    LangInfo { name: "Italian", own: "Italiano", script: Script::Latin },
+    LangInfo { name: "Portuguese", own: "Português", script: Script::Latin },
+];
+
+impl Lang {
+    pub const HEBREW: Lang = Lang(0);
+    const ENGLISH: Lang = Lang(1);
+
+    pub fn all() -> impl Iterator<Item = Lang> {
+        (0..LANGS.len()).map(|i| Lang(i as u8))
+    }
+
+    pub fn info(self) -> &'static LangInfo {
+        &LANGS[usize::from(self.0).min(LANGS.len() - 1)]
+    }
+
+    pub fn named(name: &str) -> Option<Lang> {
+        Lang::all().find(|l| l.info().name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// Whether `para` reads as this language already, and so stays as written. A script of its
+    /// own tells; among the Latin ones only English is taken for granted, since that is what
+    /// replies are written in, and the others are always asked for.
+    fn reads(self, para: &str) -> bool {
+        match self.info().script {
+            Script::Latin => self == Lang::ENGLISH && text::mostly(para, Script::Latin),
+            script => text::mostly(para, script),
+        }
+    }
+}
+
 /// Which translator produced a paragraph: the quick one first, the stronger one over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
@@ -40,6 +95,7 @@ pub struct Shadow {
 #[derive(Clone, Debug)]
 pub struct Batch {
     pub tier: Tier,
+    pub lang: Lang,
     pub paras: Vec<String>,
 }
 
@@ -53,20 +109,24 @@ pub struct Plan {
 /// Per-window tracked state stored in `opencode_kernel::StateSlots`.
 #[derive(Debug)]
 pub struct ReadingState {
+    /// Every reply reads in `language`, unless it was switched by itself.
     pub enabled: bool,
+    pub language: Lang,
+    /// The languages a reply offers, as chosen in the settings.
+    pub offered: Vec<Lang>,
     /// Show what the model wrote while this holds, without forgetting the translation.
     pub peek: bool,
-    /// Replies switched one by one, against `enabled`: message id to whether it reads translated.
-    pub overrides: HashMap<String, bool>,
+    /// Replies switched one by one: message id to the language it reads in, or `None` for as written.
+    pub overrides: HashMap<String, Option<Lang>>,
     /// The quick translator, and the stronger one whose answer replaces the quick one's; each
     /// is `provider/model`, and the stronger one is empty when there is no second pass.
     pub fast_model: String,
     pub better_model: String,
-    pub cache: HashMap<u64, Entry>,
+    pub cache: HashMap<(u64, Lang), Entry>,
     pub shadows: HashMap<(String, usize), Shadow>,
-    queued: HashSet<(u64, Tier)>,
-    queue: VecDeque<(Tier, u64, String)>,
-    failed: HashSet<(u64, Tier)>,
+    queued: HashSet<(u64, Tier, Lang)>,
+    queue: VecDeque<(Tier, Lang, u64, String)>,
+    failed: HashSet<(u64, Tier, Lang)>,
     pub running: usize,
     /// Moves when a translation lands or a switch flips, so the adapter syncs again.
     pub rev: u64,
@@ -81,6 +141,8 @@ impl Default for ReadingState {
     fn default() -> Self {
         Self {
             enabled: false,
+            language: Lang::HEBREW,
+            offered: vec![Lang::HEBREW],
             peek: false,
             overrides: HashMap::new(),
             fast_model: "anthropic/claude-haiku-5-5".to_owned(),
@@ -106,19 +168,24 @@ const BATCH_CHARS: usize = 2400;
 const BATCH_PARAS: usize = 12;
 
 impl ReadingState {
-    /// Whether `message` is set to read translated: by its own switch, or by the session's.
-    pub fn wants(&self, message: &str) -> bool {
-        self.overrides.get(message).copied().unwrap_or(self.enabled)
+    /// What every reply reads in when it has no switch of its own.
+    fn common(&self) -> Option<Lang> {
+        self.enabled.then_some(self.language)
     }
 
-    /// Whether `message` shows its translation now (not while peeking at the original).
-    pub fn shows(&self, message: &str) -> bool {
-        !self.peek && self.wants(message)
+    /// The language `message` is set to read in: by its own switch, or by the session's.
+    pub fn wants(&self, message: &str) -> Option<Lang> {
+        self.overrides.get(message).copied().unwrap_or_else(|| self.common())
+    }
+
+    /// The language `message` shows now (none while peeking at the original).
+    pub fn shows(&self, message: &str) -> Option<Lang> {
+        if self.peek { None } else { self.wants(message) }
     }
 
     /// Whether anything is set to read translated, so translations are worth asking for.
     pub fn active(&self) -> bool {
-        self.enabled || self.overrides.values().any(|on| *on)
+        self.enabled || self.overrides.values().any(Option::is_some)
     }
 
     /// The session's switch: every reply follows it again.
@@ -130,40 +197,49 @@ impl ReadingState {
         self.touch();
     }
 
-    /// Switches the replies of one turn together, to the opposite of its first. Returns the new state.
-    pub fn flip(&mut self, messages: &[String]) -> bool {
-        let Some(first) = messages.first() else { return false };
-        let on = !self.wants(first);
-        self.set_turn(messages, on);
-        on
-    }
-
-    pub fn set_turn(&mut self, messages: &[String], on: bool) {
+    /// The replies of one turn read in `choice` together (`None`: as written).
+    pub fn set_turn(&mut self, messages: &[String], choice: Option<Lang>) {
+        let common = self.common();
         for m in messages {
-            if on == self.enabled {
+            if choice == common {
                 self.overrides.remove(m);
             } else {
-                self.overrides.insert(m.clone(), on);
+                self.overrides.insert(m.clone(), choice);
             }
         }
         self.retry_failed();
         self.touch();
     }
 
-    /// Forgets the translations of the paragraphs of part `(message, part)`, which holds
-    /// `current`, so they are asked for again (from the translators chosen now).
-    pub fn forget(&mut self, message: &str, part: usize, current: &str) {
+    /// The languages on offer changed in the settings: `language` stays one of them.
+    pub fn offer(&mut self, lang: Lang, on: bool) {
+        self.offered.retain(|l| *l != lang);
+        if on {
+            self.offered.push(lang);
+            self.offered.sort();
+        }
+        if !self.offered.contains(&self.language)
+            && let Some(first) = self.offered.first()
+        {
+            self.language = *first;
+        }
+        self.touch();
+    }
+
+    /// Forgets the translations into `lang` of the paragraphs of part `(message, part)`, which
+    /// holds `current`, so they are asked for again (from the translators chosen now).
+    pub fn forget(&mut self, message: &str, part: usize, current: &str, lang: Lang) {
         let cur_hash = text::hash(current);
         let original = match self.shadows.get(&(message.to_owned(), part)) {
             Some(sh) if sh.applied == cur_hash => sh.original.clone(),
             _ => current.to_owned(),
         };
         for p in text::split(&original, false) {
-            if p.send {
+            if p.prose {
                 let h = text::hash(p.text);
-                self.dirty_cache |= self.cache.remove(&h).is_some();
-                self.failed.remove(&(h, Tier::Fast));
-                self.failed.remove(&(h, Tier::Better));
+                self.dirty_cache |= self.cache.remove(&(h, lang)).is_some();
+                self.failed.remove(&(h, Tier::Fast, lang));
+                self.failed.remove(&(h, Tier::Better, lang));
             }
         }
         self.touch();
@@ -173,38 +249,38 @@ impl ReadingState {
         self.rev += 1;
     }
 
-    fn want(&mut self, tier: Tier, h: u64, para: &str) {
-        if self.failed.contains(&(h, tier)) || self.queued.contains(&(h, tier)) {
+    fn want(&mut self, tier: Tier, lang: Lang, h: u64, para: &str) {
+        if self.failed.contains(&(h, tier, lang)) || self.queued.contains(&(h, tier, lang)) {
             return;
         }
-        self.queued.insert((h, tier));
-        self.queue.push_back((tier, h, para.to_owned()));
+        self.queued.insert((h, tier, lang));
+        self.queue.push_back((tier, lang, h, para.to_owned()));
     }
 
-    /// The text of `original` as it should read now: translated paragraphs where there are any,
-    /// the rest as written. Paragraphs without a translation are queued.
-    fn compose(&mut self, original: &str, streaming: bool) -> String {
+    /// The text of `original` as it should read in `lang` now: translated paragraphs where there
+    /// are any, the rest as written. Paragraphs without a translation are queued.
+    fn compose(&mut self, original: &str, streaming: bool, lang: Lang) -> String {
         let paras = text::split(original, streaming);
         let mut out = String::with_capacity(original.len() + original.len() / 4);
         for (i, p) in paras.iter().enumerate() {
             if i > 0 {
                 out.push_str("\n\n");
             }
-            if !p.send {
+            if !p.prose || lang.reads(p.text) {
                 out.push_str(p.text);
                 continue;
             }
             let h = text::hash(p.text);
-            match self.cache.get(&h) {
+            match self.cache.get(&(h, lang)) {
                 Some(e) => {
                     out.push_str(&e.text);
                     if e.tier == Tier::Fast && !self.better_model.is_empty() {
-                        self.want(Tier::Better, h, p.text);
+                        self.want(Tier::Better, lang, h, p.text);
                     }
                 }
                 None => {
                     out.push_str(p.text);
-                    self.want(Tier::Fast, h, p.text);
+                    self.want(Tier::Fast, lang, h, p.text);
                 }
             }
         }
@@ -226,9 +302,12 @@ impl ReadingState {
             // Never seen, or the server put its own text back (a reload, the step's end).
             _ => current.to_owned(),
         };
-        let desired = if self.shows(message) { self.compose(&original, streaming) } else { original.clone() };
+        let desired = match self.shows(message) {
+            Some(lang) => self.compose(&original, streaming, lang),
+            None => original.clone(),
+        };
         let write = (text::hash(&desired) != cur_hash).then(|| desired.clone());
-        if !self.wants(message) && write.is_none() {
+        if self.wants(message).is_none() && write.is_none() {
             self.shadows.remove(&key);
             return Plan { write };
         }
@@ -236,26 +315,28 @@ impl ReadingState {
         Plan { write }
     }
 
-    /// The next request to send, when a slot is free: quick translations before stronger ones.
+    /// The next request to send, when a slot is free: quick translations before stronger ones,
+    /// one language in a request.
     pub fn next_batch(&mut self) -> Option<Batch> {
         if self.running >= MAX_RUNNING || self.queue.is_empty() {
             return None;
         }
         let tier = if self.queue.iter().any(|(t, ..)| *t == Tier::Fast) { Tier::Fast } else { Tier::Better };
+        let lang = self.queue.iter().find(|(t, ..)| *t == tier).map(|(_, l, ..)| *l)?;
         let mut paras = Vec::new();
         let mut chars = 0;
         let mut rest = VecDeque::with_capacity(self.queue.len());
-        while let Some((t, h, p)) = self.queue.pop_front() {
+        while let Some((t, l, h, p)) = self.queue.pop_front() {
             let fits = paras.is_empty() || (chars + p.len() <= BATCH_CHARS && paras.len() < BATCH_PARAS);
             // The stronger pass only makes sense while the quick answer is what is cached.
-            let stale = t == Tier::Better && self.cache.get(&h).is_some_and(|e| e.tier == Tier::Better);
+            let stale = t == Tier::Better && self.cache.get(&(h, l)).is_some_and(|e| e.tier == Tier::Better);
             if stale {
-                self.queued.remove(&(h, t));
-            } else if t == tier && fits {
+                self.queued.remove(&(h, t, l));
+            } else if t == tier && l == lang && fits {
                 chars += p.len();
                 paras.push(p);
             } else {
-                rest.push_back((t, h, p));
+                rest.push_back((t, l, h, p));
             }
         }
         self.queue = rest;
@@ -263,7 +344,7 @@ impl ReadingState {
             return None;
         }
         self.running += 1;
-        Some(Batch { tier, paras })
+        Some(Batch { tier, lang, paras })
     }
 
     /// A request came back: `answer` is the translator's text, or why there is none.
@@ -276,19 +357,19 @@ impl ReadingState {
         if let Err(e) = answer {
             self.last_error = Some(e);
         }
-        for (p, he) in batch.paras.iter().zip(got) {
+        for (p, translated) in batch.paras.iter().zip(got) {
             let h = text::hash(p);
-            self.queued.remove(&(h, batch.tier));
-            match he {
-                Some(he) => {
-                    let keep = self.cache.get(&h).is_some_and(|e| e.tier > batch.tier);
+            self.queued.remove(&(h, batch.tier, batch.lang));
+            match translated {
+                Some(translated) => {
+                    let keep = self.cache.get(&(h, batch.lang)).is_some_and(|e| e.tier > batch.tier);
                     if !keep {
-                        self.cache.insert(h, Entry { text: he.into(), tier: batch.tier });
+                        self.cache.insert((h, batch.lang), Entry { text: translated.into(), tier: batch.tier });
                         self.dirty_cache = true;
                     }
                 }
                 None => {
-                    self.failed.insert((h, batch.tier));
+                    self.failed.insert((h, batch.tier, batch.lang));
                 }
             }
         }
@@ -297,12 +378,12 @@ impl ReadingState {
 
     /// Drops what waits to be sent (another session is on screen now). Requests in flight finish.
     pub fn drop_queue(&mut self) {
-        for (t, h, _) in self.queue.drain(..) {
-            self.queued.remove(&(h, t));
+        for (t, l, h, _) in self.queue.drain(..) {
+            self.queued.remove(&(h, t, l));
         }
     }
 
-    /// Lets paragraphs that failed be asked for again (the user flipped the switch).
+    /// Lets paragraphs that failed be asked for again (the user flipped a switch).
     pub fn retry_failed(&mut self) {
         self.failed.clear();
         self.last_error = None;

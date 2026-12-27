@@ -15,9 +15,8 @@ use crate::popup::{Item, Menu, MenuButton as _};
 
 static READING: Slot<ReadingState> = Slot::new();
 
-/// The language replies are read in, and its name on the button that switches a reply to it.
-const LANGUAGE: &str = "Hebrew";
-const LANGUAGE_OWN: &str = "עברית";
+/// The id of this feature's page in Settings.
+pub(crate) const PAGE: &str = "reading";
 /// How far back from the end of the session replies are translated by the session's switch.
 /// A reply switched by its own button is translated wherever it is.
 const WINDOW: usize = 60;
@@ -105,49 +104,58 @@ fn log(line: impl FnOnce() -> String) {
     }
 }
 
-/// Translations kept between launches: one JSON line per paragraph, `[hash, tier, text]`.
-fn cache_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::PathBuf::from(home).join(".local/share/opencode-reading").join(format!("{}.jsonl", LANGUAGE.to_lowercase())))
+/// Where this feature keeps its files.
+fn dir() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share/opencode-reading"))
 }
 
-/// Whether the switch was left on, kept as a file that is there or not.
-fn switch_path() -> Option<std::path::PathBuf> {
-    cache_path().map(|p| p.with_file_name("on"))
+fn write(name: &str, contents: String) {
+    let Some(dir) = dir() else { return };
+    let _made = std::fs::create_dir_all(&dir);
+    let _written = std::fs::write(dir.join(name), contents);
 }
 
+fn read(name: &str) -> Option<String> {
+    std::fs::read_to_string(dir()?.join(name)).ok()
+}
+
+/// Whether the session's switch was left on, kept as a file that is there or not.
 fn save_switch(on: bool) {
-    let Some(path) = switch_path() else { return };
     if on {
-        if let Some(dir) = path.parent() {
-            let _made = std::fs::create_dir_all(dir);
-        }
-        let _written = std::fs::write(path, "");
-    } else {
-        let _removed = std::fs::remove_file(path);
+        write("on", String::new());
+    } else if let Some(dir) = dir() {
+        let _removed = std::fs::remove_file(dir.join("on"));
     }
 }
 
-/// The two translators, kept as two lines (`provider/model`; the second is empty for one pass).
-fn models_path() -> Option<std::path::PathBuf> {
-    cache_path().map(|p| p.with_file_name("models"))
+/// The choices of the settings page, a line each: the two translators (`provider/model`; the
+/// second is empty for one pass), the languages on offer, and the one every reply reads in.
+fn save_settings(st: &ReadingState) {
+    let offered: Vec<&str> = st.offered.iter().map(|l| l.info().name).collect();
+    write("settings", format!("{}\n{}\n{}\n{}\n", st.fast_model, st.better_model, offered.join(","), st.language.info().name));
 }
 
-fn save_models(st: &ReadingState) {
-    let Some(path) = models_path() else { return };
-    if let Some(dir) = path.parent() {
-        let _made = std::fs::create_dir_all(dir);
-    }
-    let _written = std::fs::write(path, format!("{}\n{}\n", st.fast_model, st.better_model));
-}
-
-fn load_models(st: &mut ReadingState) {
-    let Some(saved) = models_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
+fn load_settings(st: &mut ReadingState) {
+    // `models` held the first two lines before there was a settings page.
+    let Some(saved) = read("settings").or_else(|| read("models")) else { return };
     let mut lines = saved.lines();
     if let Some(fast) = lines.next().filter(|l| l.contains('/')) {
         st.fast_model = fast.to_owned();
         st.better_model = lines.next().unwrap_or_default().to_owned();
     }
+    let offered: Vec<Lang> = lines.next().unwrap_or_default().split(',').filter_map(Lang::named).collect();
+    if !offered.is_empty() {
+        st.offered = offered;
+        st.offered.sort();
+        st.offered.dedup();
+    }
+    st.language = lines.next().and_then(Lang::named).filter(|l| st.offered.contains(l)).unwrap_or(st.offered[0]);
+}
+
+/// Translations kept between launches, a file for each language (`hebrew.jsonl`): one JSON
+/// line per paragraph, `[hash, tier, text]`.
+fn cache_file(lang: Lang) -> String {
+    format!("{}.jsonl", lang.info().name.to_lowercase())
 }
 
 fn load_cache(s: &mut App) {
@@ -156,11 +164,13 @@ fn load_cache(s: &mut App) {
     }
     let st = s.kernel.slots.get_mut(&READING);
     st.loaded = true;
-    let Some(text) = cache_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
-    for line in text.lines() {
-        let Ok(serde_json::Value::Array(row)) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        let (Some(h), Some(tier), Some(he)) = (row.first().and_then(|v| v.as_str()).and_then(|h| h.parse::<u64>().ok()), row.get(1).and_then(|v| v.as_u64()), row.get(2).and_then(|v| v.as_str())) else { continue };
-        st.cache.insert(h, Entry { text: he.into(), tier: if tier == 1 { Tier::Better } else { Tier::Fast } });
+    for lang in Lang::all() {
+        let Some(text) = read(&cache_file(lang)) else { continue };
+        for line in text.lines() {
+            let Ok(serde_json::Value::Array(row)) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let (Some(h), Some(tier), Some(translated)) = (row.first().and_then(|v| v.as_str()).and_then(|h| h.parse::<u64>().ok()), row.get(1).and_then(|v| v.as_u64()), row.get(2).and_then(|v| v.as_str())) else { continue };
+            st.cache.insert((h, lang), Entry { text: translated.into(), tier: if tier == 1 { Tier::Better } else { Tier::Fast } });
+        }
     }
     log(|| format!("cache: {} paragraphs", st.cache.len()));
 }
@@ -169,16 +179,15 @@ fn save_cache(st: &mut ReadingState) {
     if !std::mem::take(&mut st.dirty_cache) {
         return;
     }
-    let Some(path) = cache_path() else { return };
-    let mut out = String::new();
-    for (h, e) in &st.cache {
+    let mut files: std::collections::HashMap<Lang, String> = std::collections::HashMap::new();
+    for ((h, lang), e) in &st.cache {
+        let out = files.entry(*lang).or_default();
         out.push_str(&serde_json::json!([h.to_string(), if e.tier == Tier::Better { 1 } else { 0 }, &*e.text]).to_string());
         out.push('\n');
     }
-    if let Some(dir) = path.parent() {
-        let _made = std::fs::create_dir_all(dir);
+    for (lang, out) in files {
+        write(&cache_file(lang), out);
     }
-    let _written = std::fs::write(path, out);
 }
 
 fn shown_session(s: &App) -> Option<String> {
@@ -192,10 +201,10 @@ fn shown_session(s: &App) -> Option<String> {
 fn send_next(s: &mut App) {
     while let Some(batch) = s.kernel.slots.get_mut(&READING).next_batch() {
         let refs: Vec<&str> = batch.paras.iter().map(String::as_str).collect();
-        let prompt = format!("{}\n\n{}", instruction(LANGUAGE), opencode_feature_reading::text::pack(&refs));
+        let prompt = format!("{}\n\n{}", instruction(batch.lang.info().name), opencode_feature_reading::text::pack(&refs));
         let st = s.kernel.slots.untracked(&READING);
         let model = if batch.tier == Tier::Fast { st.fast_model.clone() } else { st.better_model.clone() };
-        log(|| format!("ask {:?} ({model}): {} paragraphs, {} chars", batch.tier, batch.paras.len(), prompt.len()));
+        log(|| format!("ask {:?} ({model}) for {}: {} paragraphs, {} chars", batch.tier, batch.lang.info().name, batch.paras.len(), prompt.len()));
         s.job_async(move |srv| async move {
             let answer = match model.split_once('/') {
                 Some(model) => srv.generate_text(&prompt, model).await.map_err(|e| e.to_string()),
@@ -274,9 +283,10 @@ fn toggle(s: &mut App, tx: &mut Tx) {
     let st = s.kernel.slots.get_mut(&READING);
     let on = !st.enabled;
     st.set_all(on);
+    let language = st.language.info().name;
     save_switch(on);
     log(|| format!("toggle: {on}"));
-    opencode_kernel::AppFeedback::toast_say(s, format!("Reading in {LANGUAGE}"), if on { "On".to_owned() } else { "Off".to_owned() });
+    opencode_kernel::AppFeedback::toast_say(s, format!("Reading in {language}"), if on { "On".to_owned() } else { "Off".to_owned() });
     sync(s, tx);
     tx.instant();
 }
@@ -305,17 +315,16 @@ fn turn_messages(s: &App, sid: &str, first: &str) -> Vec<String> {
     .collect()
 }
 
-/// The button of one reply: its turn reads in the other language.
-fn flip(s: &mut App, sid: &str, first: &str, tx: &mut Tx) {
+/// One reply reads in `choice` (`None`: as it was written).
+fn choose(s: &mut App, sid: &str, first: &str, choice: Option<Lang>) {
     let turn = turn_messages(s, sid, first);
-    let on = s.kernel.slots.get_mut(&READING).flip(&turn);
-    log(|| format!("flip {first}: {on} ({} messages)", turn.len()));
-    sync(s, tx);
-    tx.instant();
+    s.kernel.slots.get_mut(&READING).set_turn(&turn, choice);
+    log(|| format!("reply {first}: {} ({} messages)", choice.map_or("original", |l| l.info().name), turn.len()));
 }
 
 /// Asks for one reply's translation again, from the translators chosen now.
 fn again(s: &mut App, sid: &str, first: &str) {
+    let Some(lang) = s.kernel.slots.untracked(&READING).wants(first) else { return };
     let turn = turn_messages(s, sid, first);
     let mut parts = Vec::new();
     if let Some(t) = rune::Tracked::untracked(&s.transcripts).get(sid) {
@@ -333,9 +342,9 @@ fn again(s: &mut App, sid: &str, first: &str) {
     }
     let st = s.kernel.slots.get_mut(&READING);
     for (message, part, current) in &parts {
-        st.forget(message, *part, current);
+        st.forget(message, *part, current, lang);
     }
-    st.set_turn(&turn, true);
+    st.retry_failed();
     save_cache(st);
 }
 
@@ -345,16 +354,16 @@ fn model_name(s: &App, model: &str) -> String {
     found.map_or_else(|| model.to_owned(), |m| m.name.to_string())
 }
 
-/// The models to choose a translator from, by provider; ids are `<pass>:provider/model`.
-fn models_menu(s: &App, title: &str, pass: &str, current: &str, optional: bool) -> Menu {
-    let mut menu = Menu::new(title.to_owned());
+/// The models to choose a translator from, by provider; an item's id is `provider/model`.
+fn models_menu(s: &App, title: &str, current: &str, optional: bool) -> Menu {
+    let mut menu = Menu::new(title.to_owned()).align(rune::Align::End).gap(4.0);
     if optional {
-        menu = menu.item(Item::new(format!("{pass}:"), "None, one pass only").checked(current.is_empty()));
+        menu = menu.item(Item::new("", "None, one pass only").checked(current.is_empty()));
     }
     let mut groups: Vec<(String, Menu)> = Vec::new();
     for m in s.composer_ext.pickers.catalog.models.iter() {
         let model = [m.provider(), "/", m.id()].concat();
-        let item = Item::new(format!("{pass}:{model}"), m.name.to_string()).checked(model == current);
+        let item = Item::new(model.clone(), m.name.to_string()).checked(model == current);
         let group = m.group.to_string();
         match groups.iter_mut().find(|(g, _)| *g == group) {
             Some((_, sub)) => *sub = std::mem::replace(sub, Menu::new(String::new())).item(item),
@@ -362,86 +371,142 @@ fn models_menu(s: &App, title: &str, pass: &str, current: &str, optional: bool) 
         }
     }
     for (group, sub) in groups {
-        menu = menu.submenu(format!("reading-{pass}-{group}"), group, sub);
+        menu = menu.submenu(format!("reading-models-{group}"), group, sub);
     }
     menu
 }
 
+/// The dropdown of one reply: as written, each language on offer, and the settings.
 fn open_menu(s: &mut App, sid: String, first: String, anchor: String, tx: &mut Tx) {
     let st = s.kernel.slots.untracked(&READING);
-    let (fast, better, all) = (st.fast_model.clone(), st.better_model.clone(), st.enabled);
-    let second = if better.is_empty() { "None".to_owned() } else { model_name(s, &better) };
-    let menu = Menu::new("Reading language")
-        .item(Item::new("again", "Translate this reply again"))
-        .separator()
-        .submenu_value("reading-fast", "First translator", model_name(s, &fast), models_menu(s, "First translator", "fast", &fast, false))
-        .submenu_value("reading-better", "Second translator", second, models_menu(s, "Second translator", "better", &better, true))
-        .separator()
-        .item(Item::new("all", if all { "Every reply in English" } else { "Every reply in Hebrew" }));
+    let current = st.wants(&first);
+    let mut menu = Menu::new("Reading language").item(Item::new("original", "Original").checked(current.is_none()));
+    for lang in &st.offered {
+        menu = menu.item(Item::new(format!("lang:{}", lang.info().name), lang.info().own).checked(current == Some(*lang)));
+    }
+    let menu = menu.separator().item(Item::new("again", "Translate again").enabled(current.is_some())).item(Item::new("settings", "Reading settings…"));
     crate::popup::open(s, menu, anchor, tx, move |s: &mut App, picked, tx| {
-        let Some(id) = picked else { return };
-        if id == "all" {
-            return toggle(s, tx);
-        }
-        if id == "again" {
-            again(s, &sid, &first);
-        } else if let Some((pass, model)) = id.split_once(':') {
-            let st = s.kernel.slots.get_mut(&READING);
-            if pass == "fast" { st.fast_model = model.to_owned() } else { st.better_model = model.to_owned() }
-            st.retry_failed();
-            st.touch();
-            save_models(st);
-            log(|| format!("translators: {} then {:?}", st.fast_model, st.better_model));
+        match picked {
+            Some("original") => choose(s, &sid, &first, None),
+            Some("again") => again(s, &sid, &first),
+            Some("settings") => return s.open_settings_page(crate::settings::pages::Page::Plugin(PAGE.to_owned()), tx),
+            Some(id) => match id.strip_prefix("lang:").and_then(Lang::named) {
+                Some(lang) => choose(s, &sid, &first, Some(lang)),
+                None => return,
+            },
+            None => return,
         }
         sync(s, tx);
         tx.instant();
     });
 }
 
-/// Moves with everything the buttons under the replies show; never 0, so they are drawn.
+/// Moves with everything the dropdowns under the replies show; never 0, so they are drawn.
 pub(crate) fn footer_version(s: &App, plugins: u64) -> u64 {
     let st = s.kernel.slots.untracked(&READING);
     (plugins ^ st.rev.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(st.busy())).max(1)
 }
 
-/// Under each reply: the language it switches to, and the menu of translators.
+/// Under each reply: the language it reads in, as a dropdown.
 pub(crate) fn footer(s: &App, p: &Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> El {
     let st = s.kernel.slots.untracked(&READING);
-    let on = st.wants(info.message_id);
-    let label = if on { "English" } else { LANGUAGE_OWN };
-    let help = if on { "Show this reply as it was written" } else { "Read this reply in Hebrew" };
+    let current = st.wants(info.message_id);
+    let label = current.map_or("Original", |l| l.info().own);
     let (sid, first) = (info.session_id.to_owned(), info.message_id.to_owned());
-    let switch = row()
-        .key(format!("reading-switch-{first}"))
-        .role("button")
-        .label(label.to_owned())
-        .help(help.to_owned())
-        .h(20.0)
-        .px(6.0)
-        .radius(4.0)
-        .center()
-        .hover(p.hover)
-        .press(p.pressed)
-        .on_press({
-            let (sid, first) = (sid.clone(), first.clone());
-            move |s: &mut App, tx: &mut Tx| flip(s, &sid, &first, tx)
-        })
-        .child(text(label).font(LABEL).color(p.muted));
     let anchor = format!("reading-menu-{first}");
-    let translators = row()
+    let select = row()
         .key(anchor.clone())
         .role("button")
-        .label("Translators".to_owned())
-        .help("Translators, and translating again".to_owned())
-        .size(20.0, 20.0)
+        .label(format!("Reading language: {label}"))
+        .help("The language this reply reads in".to_owned())
+        .h(20.0)
+        .px(6.0)
+        .gap(4.0)
         .radius(4.0)
-        .center()
+        .center_y()
         .hover(p.hover)
         .press(p.pressed)
         .menu_button(anchor.clone(), move |s: &mut App, tx: &mut Tx| open_menu(s, sid.clone(), first.clone(), anchor.clone(), tx))
+        .child(text(label).font(LABEL).color(p.muted))
         .child(icon(&ic::CHEVRON_DOWN, 12.0).color(p.icon_faint));
-    let waiting = (on && st.busy()).then(|| text("…").key("reading-waiting").font(LABEL).color(p.faint));
-    row().key(format!("reading-{}", info.message_id)).h(20.0).gap(2.0).center_y().child(switch).child(translators).children(waiting)
+    let waiting = (current.is_some() && st.busy()).then(|| text("…").key("reading-waiting").font(LABEL).color(p.faint));
+    row().key(format!("reading-{}", info.message_id)).h(20.0).gap(2.0).center_y().child(select).children(waiting)
+}
+
+/// A settings row's dropdown: what is chosen, and the menu it opens.
+fn dropdown(s: &App, p: &Pal, key: &'static str, label: &str, menu: fn(&App) -> Menu, pick: fn(&mut ReadingState, &str)) -> El {
+    use opencode_ui::popup::PopupHost as _;
+    crate::settings::pages::ghost_menu_button(p, key, label, None, false, true, s.popup().open_at(key), move |s: &mut App, tx: &mut Tx| {
+        crate::popup::open(s, menu(s), key, tx, move |s: &mut App, picked, tx| {
+            let Some(id) = picked else { return };
+            let st = s.kernel.slots.get_mut(&READING);
+            pick(st, id);
+            st.retry_failed();
+            st.touch();
+            save_settings(st);
+            log(|| format!("settings: {} then {:?}, into {}", st.fast_model, st.better_model, st.language.info().name));
+            tx.instant();
+        });
+    })
+}
+
+/// This feature's page in Settings: the languages a reply offers, and the two translators.
+pub(crate) fn settings_page(s: &App, p: &Pal) -> (String, String, El, Option<El>) {
+    use crate::settings::{list, pages::section, setting, switch};
+    let st = s.kernel.slots.get(&READING);
+    let languages = Lang::all()
+        .map(|lang| {
+            let (info, on) = (lang.info(), st.offered.contains(&lang));
+            let control = switch(p, &format!("reading-offer-{}-switch", info.name), on).on_press(move |s: &mut App| {
+                let st = s.kernel.slots.get_mut(&READING);
+                // The last language stays: a reply always has one to offer.
+                if on && st.offered.len() == 1 {
+                    return;
+                }
+                st.offer(lang, !on);
+                save_settings(st);
+            });
+            setting(p, &format!("reading-offer-{}", info.name), info.own, if info.own == info.name { "" } else { info.name }, control)
+        })
+        .collect();
+    let every = dropdown(
+        s,
+        p,
+        "reading-language-select",
+        st.language.info().own,
+        |s| {
+            let st = s.kernel.slots.untracked(&READING);
+            Menu::picker("Language", st.offered.iter().map(|l| (l.info().name, l.info().own)), st.language.info().name).align(rune::Align::End).gap(4.0)
+        },
+        |st, id| st.language = Lang::named(id).unwrap_or(st.language),
+    );
+    let first = dropdown(s, p, "reading-fast-select", &model_name(s, &st.fast_model), |s| models_menu(s, "First translator", &s.kernel.slots.untracked(&READING).fast_model, false), |st, id| st.fast_model = id.to_owned());
+    let second_name = if st.better_model.is_empty() { "None".to_owned() } else { model_name(s, &st.better_model) };
+    let second = dropdown(s, p, "reading-better-select", &second_name, |s| models_menu(s, "Second translator", &s.kernel.slots.untracked(&READING).better_model, true), |st, id| st.better_model = id.to_owned());
+    let body = rune::col()
+        .w_full()
+        .gap(32.0)
+        .child(section(p, "reading-languages", Some("Languages"), list(p, "reading-languages-list", languages)))
+        .child(section(
+            p,
+            "reading-every",
+            Some("Every reply"),
+            list(p, "reading-every-list", vec![setting(p, "reading-language", "Language", "What ⌘⇧H turns every reply into. Each reply can still be switched by itself.", every)]),
+        ))
+        .child(section(
+            p,
+            "reading-translators",
+            Some("Translators"),
+            list(
+                p,
+                "reading-translators-list",
+                vec![
+                    setting(p, "reading-fast", "First translator", "A quick model: its translation is shown first.", first),
+                    setting(p, "reading-better", "Second translator", "A stronger model: its translation replaces the first one's when it arrives.", second),
+                ],
+            ),
+        ));
+    ("Reading language".to_owned(), "Read the agent's replies in your own language. The languages switched on here are offered under each reply.".to_owned(), body, None)
 }
 
 /// Kernel feature registration for Reading language.
@@ -456,19 +521,19 @@ impl Feature<App> for ReadingFeature {
         builder.register_slot(&READING);
         builder.add_setup("reading.switch", |s, _| {
             let st = s.kernel.slots.get_mut(&READING);
-            load_models(st);
-            if switch_path().is_some_and(|p| p.exists()) {
+            load_settings(st);
+            if dir().is_some_and(|d| d.join("on").exists()) {
                 st.enabled = true;
             }
         });
         builder.schedule(crate::tick::stage::INGEST_STREAM, "reading.sync", |s, _, tx| sync(s, tx));
         builder.add_command(
-            CommandEntry::<App>::new("reading.toggle", "Reading language: read replies in Hebrew", crate::commands::order::READING_TOGGLE, toggle)
+            CommandEntry::<App>::new("reading.toggle", "Reading language: read every reply translated", crate::commands::order::READING_TOGGLE, toggle)
                 .titled(|s| {
                     CommandTitle::Static(if s.kernel.slots.untracked(&READING).enabled {
                         "Reading language: back to the original"
                     } else {
-                        "Reading language: read replies in Hebrew"
+                        "Reading language: read every reply translated"
                     })
                 })
                 .slash("hebrew")
