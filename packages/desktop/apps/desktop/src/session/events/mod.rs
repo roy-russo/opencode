@@ -274,6 +274,14 @@ impl App {
         self.react_live(&e, tx)
     }
 
+    /// Reading language (`surfaces/reading.rs`): puts `text` in the `ordinal`-th text part of a
+    /// reply, as a `session.text.ended` heard only here, so every version and stamp follows.
+    pub(crate) fn reading_write_text(&mut self, sid: &str, message: &str, ordinal: usize, text: &str) -> bool {
+        let data = serde_json::json!({ "sessionID": sid, "assistantMessageID": message, "ordinal": ordinal, "text": text });
+        let now = *self.now_ms;
+        self.apply_transcript_event("session.text.ended", &data, sid, now).0
+    }
+
     fn apply_transcript_event(&mut self, ty: &str, data: &Value, sid: &str, now: i64) -> (bool, bool) {
         let is_running = rune::Tracked::untracked(&self.running).contains(sid);
         let Some(((applied, reread, structural), child_summary)) = self.transcript_edits.edit_event_with_gap(&mut self.transcripts, sid, ty, data, is_running, |t, gapped| {

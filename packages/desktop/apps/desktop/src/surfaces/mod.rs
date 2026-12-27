@@ -7,6 +7,7 @@ pub mod glitch;
 pub mod mcp_apps;
 #[cfg(feature = "office")]
 pub mod office;
+pub mod reading;
 pub mod review;
 pub(crate) mod split;
 pub mod terminal;

@@ -72,6 +72,7 @@ opencode-feature-panels = { path = "../../features/panels" }
 opencode-feature-plugin-boot = { path = "../../features/plugin-boot" }
 opencode-feature-plugin-dormancy = { path = "../../features/plugin-dormancy" }
 opencode-feature-projects = { path = "../../features/projects" }
+opencode-feature-reading = { path = "../../features/reading" }
 opencode-feature-restore = { path = "../../features/restore" }
 opencode-feature-review = { path = "../../features/review" }
 opencode-feature-session-menu = { path = "../../features/session-menu" }
