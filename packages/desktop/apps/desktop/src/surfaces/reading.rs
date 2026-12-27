@@ -38,8 +38,10 @@ struct Seen {
     streaming: bool,
 }
 
+/// The text parts of the session's last replies that changed since they were last planned.
 fn collect(s: &App, sid: &str) -> Vec<Seen> {
     let Some(t) = rune::Tracked::untracked(&s.transcripts).get(sid) else { return Vec::new() };
+    let st = s.kernel.slots.untracked(&READING);
     let from = t.messages.len().saturating_sub(WINDOW);
     let mut out = Vec::new();
     for m in &t.messages[from..] {
@@ -48,7 +50,9 @@ fn collect(s: &App, sid: &str) -> Vec<Seen> {
         let mut ordinal = 0;
         for (k, p) in a.parts.iter().enumerate() {
             let Part::Text { text } = p else { continue };
-            if !text.is_empty() {
+            let generation = a.part_gen(k).map_or(0, |g| g.get());
+            let fresh = STAMPS.with_borrow(|stamps| stamps.get(&(a.id.clone(), k)).is_some_and(|&(g, rev)| g == generation && rev == st.rev));
+            if !text.is_empty() && !fresh {
                 out.push(Seen { message: a.id.clone(), part: k, ordinal, text: text.as_cow().into_owned(), streaming });
             }
             ordinal += 1;
@@ -57,10 +61,35 @@ fn collect(s: &App, sid: &str) -> Vec<Seen> {
     out
 }
 
+/// Stamps `(message, part)` as planned at its current generation and the state's `rev`.
+fn stamp(s: &App, sid: &str, message: &str, part: usize) {
+    let Some(t) = rune::Tracked::untracked(&s.transcripts).get(sid) else { return };
+    let rev = s.kernel.slots.untracked(&READING).rev;
+    let generation = t.messages.iter().rev().find_map(|m| match m {
+        Message::Assistant(a) if a.id == message => Some(a.part_gen(part).map_or(0, |g| g.get())),
+        _ => None,
+    });
+    if let Some(g) = generation {
+        STAMPS.with_borrow_mut(|stamps| {
+            if stamps.len() > 4096 {
+                stamps.clear();
+            }
+            stamps.insert((message.to_owned(), part), (g, rev));
+        });
+    }
+}
+
+thread_local! {
+    /// `(message, part)` to the part generation and state `rev` it was last planned at, so a
+    /// streaming reply costs one part's text per delta, not the whole session's.
+    static STAMPS: std::cell::RefCell<std::collections::HashMap<(String, usize), (u64, u64)>> = std::cell::RefCell::default();
+}
+
 fn log(line: impl FnOnce() -> String) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("OPENCODE_READING_LOG").is_some()) {
-        eprintln!("reading: {}", line());
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        eprintln!("reading: {:>7.2} {}", START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32(), line());
     }
 }
 
@@ -68,6 +97,23 @@ fn log(line: impl FnOnce() -> String) {
 fn cache_path() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(std::path::PathBuf::from(home).join(".local/share/opencode-reading").join(format!("{}.jsonl", LANGUAGE.to_lowercase())))
+}
+
+/// Whether the switch was left on, kept as a file that is there or not.
+fn switch_path() -> Option<std::path::PathBuf> {
+    cache_path().map(|p| p.with_file_name("on"))
+}
+
+fn save_switch(on: bool) {
+    let Some(path) = switch_path() else { return };
+    if on {
+        if let Some(dir) = path.parent() {
+            let _made = std::fs::create_dir_all(dir);
+        }
+        let _written = std::fs::write(path, "");
+    } else {
+        let _removed = std::fs::remove_file(path);
+    }
 }
 
 fn load_cache(s: &mut App) {
@@ -150,17 +196,22 @@ fn sync(s: &mut App, tx: &mut Tx) -> bool {
         s.kernel.slots.get_mut(&READING).drop_queue();
     }
     // Newest first: the end of the session is what is on screen.
-    for part in collect(s, &sid).into_iter().rev() {
-        // A reply still streaming keeps its own text for now: its deltas append to what is there.
-        if part.streaming {
-            continue;
-        }
-        let plan = s.kernel.slots.get_mut(&READING).plan(&part.message, part.part, &part.text, false);
+    let parts = collect(s, &sid);
+    if !parts.is_empty() {
+        log(|| format!("sync v{}: {} parts changed, {} streaming", key.1, parts.len(), parts.iter().filter(|p| p.streaming).count()));
+    }
+    for part in parts.into_iter().rev() {
+        // A reply still streaming: its closed paragraphs are translated, and the deltas that
+        // follow append to what is there.
+        let plan = s.kernel.slots.get_mut(&READING).plan(&part.message, part.part, &part.text, part.streaming);
         if let Some(text) = plan.write {
             wrote |= s.reading_write_text(&sid, &part.message, part.ordinal, &text);
         }
+        stamp(s, &sid, &part.message, part.part);
     }
-    log(|| format!("sync {sid}: wrote {wrote}"));
+    if wrote {
+        log(|| "wrote".to_owned());
+    }
     send_next(s);
     let version = s.own_transcript_version(&sid);
     let st = s.kernel.slots.get_mut(&READING);
@@ -183,6 +234,7 @@ fn toggle(s: &mut App, tx: &mut Tx) {
     st.retry_failed();
     st.touch();
     let on = st.enabled;
+    save_switch(on);
     log(|| format!("toggle: {on}"));
     opencode_kernel::AppFeedback::toast_say(s, format!("Reading in {LANGUAGE}"), if on { "On".to_owned() } else { "Off".to_owned() });
     sync(s, tx);
@@ -210,6 +262,11 @@ impl Feature<App> for ReadingFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&READING);
+        builder.add_setup("reading.switch", |s, _| {
+            if switch_path().is_some_and(|p| p.exists()) {
+                s.kernel.slots.get_mut(&READING).enabled = true;
+            }
+        });
         builder.schedule(crate::tick::stage::INGEST_STREAM, "reading.sync", |s, _, tx| sync(s, tx));
         builder.add_command(
             CommandEntry::<App>::new("reading.toggle", "Reading language: read replies in Hebrew", crate::commands::order::UNDO, toggle)
