@@ -111,5 +111,7 @@ pub const DIAG_OPEN_CAPTURE: u16 = 536;
 pub const DIAG_INSPECT_CAPTURE: u16 = 537;
 pub const MCP_TOGGLE: u16 = 540;
 pub const TEXT_RENDERING_CYCLE: u16 = 550;
+pub const READING_TOGGLE: u16 = 552;
+pub const READING_PEEK: u16 = 554;
 #[cfg(feature = "perf-monitor")]
 pub const PERF_TOGGLE: u16 = 560;

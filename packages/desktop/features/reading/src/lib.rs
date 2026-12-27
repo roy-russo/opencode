@@ -56,8 +56,12 @@ pub struct ReadingState {
     pub enabled: bool,
     /// Show what the model wrote while this holds, without forgetting the translation.
     pub peek: bool,
-    /// Ask the stronger model too, and let its answer replace the quick one.
-    pub better: bool,
+    /// Replies switched one by one, against `enabled`: message id to whether it reads translated.
+    pub overrides: HashMap<String, bool>,
+    /// The quick translator, and the stronger one whose answer replaces the quick one's; each
+    /// is `provider/model`, and the stronger one is empty when there is no second pass.
+    pub fast_model: String,
+    pub better_model: String,
     pub cache: HashMap<u64, Entry>,
     pub shadows: HashMap<(String, usize), Shadow>,
     queued: HashSet<(u64, Tier)>,
@@ -78,7 +82,9 @@ impl Default for ReadingState {
         Self {
             enabled: false,
             peek: false,
-            better: true,
+            overrides: HashMap::new(),
+            fast_model: "anthropic/claude-haiku-5-5".to_owned(),
+            better_model: "anthropic/claude-sonnet-5-6".to_owned(),
             cache: HashMap::new(),
             shadows: HashMap::new(),
             queued: HashSet::new(),
@@ -100,8 +106,67 @@ const BATCH_CHARS: usize = 2400;
 const BATCH_PARAS: usize = 12;
 
 impl ReadingState {
-    pub fn showing_translation(&self) -> bool {
-        self.enabled && !self.peek
+    /// Whether `message` is set to read translated: by its own switch, or by the session's.
+    pub fn wants(&self, message: &str) -> bool {
+        self.overrides.get(message).copied().unwrap_or(self.enabled)
+    }
+
+    /// Whether `message` shows its translation now (not while peeking at the original).
+    pub fn shows(&self, message: &str) -> bool {
+        !self.peek && self.wants(message)
+    }
+
+    /// Whether anything is set to read translated, so translations are worth asking for.
+    pub fn active(&self) -> bool {
+        self.enabled || self.overrides.values().any(|on| *on)
+    }
+
+    /// The session's switch: every reply follows it again.
+    pub fn set_all(&mut self, on: bool) {
+        self.enabled = on;
+        self.peek = false;
+        self.overrides.clear();
+        self.retry_failed();
+        self.touch();
+    }
+
+    /// Switches the replies of one turn together, to the opposite of its first. Returns the new state.
+    pub fn flip(&mut self, messages: &[String]) -> bool {
+        let Some(first) = messages.first() else { return false };
+        let on = !self.wants(first);
+        self.set_turn(messages, on);
+        on
+    }
+
+    pub fn set_turn(&mut self, messages: &[String], on: bool) {
+        for m in messages {
+            if on == self.enabled {
+                self.overrides.remove(m);
+            } else {
+                self.overrides.insert(m.clone(), on);
+            }
+        }
+        self.retry_failed();
+        self.touch();
+    }
+
+    /// Forgets the translations of the paragraphs of part `(message, part)`, which holds
+    /// `current`, so they are asked for again (from the translators chosen now).
+    pub fn forget(&mut self, message: &str, part: usize, current: &str) {
+        let cur_hash = text::hash(current);
+        let original = match self.shadows.get(&(message.to_owned(), part)) {
+            Some(sh) if sh.applied == cur_hash => sh.original.clone(),
+            _ => current.to_owned(),
+        };
+        for p in text::split(&original, false) {
+            if p.send {
+                let h = text::hash(p.text);
+                self.dirty_cache |= self.cache.remove(&h).is_some();
+                self.failed.remove(&(h, Tier::Fast));
+                self.failed.remove(&(h, Tier::Better));
+            }
+        }
+        self.touch();
     }
 
     pub fn touch(&mut self) {
@@ -133,7 +198,7 @@ impl ReadingState {
             match self.cache.get(&h) {
                 Some(e) => {
                     out.push_str(&e.text);
-                    if e.tier == Tier::Fast && self.better {
+                    if e.tier == Tier::Fast && !self.better_model.is_empty() {
                         self.want(Tier::Better, h, p.text);
                     }
                 }
@@ -161,9 +226,9 @@ impl ReadingState {
             // Never seen, or the server put its own text back (a reload, the step's end).
             _ => current.to_owned(),
         };
-        let desired = if self.showing_translation() { self.compose(&original, streaming) } else { original.clone() };
+        let desired = if self.shows(message) { self.compose(&original, streaming) } else { original.clone() };
         let write = (text::hash(&desired) != cur_hash).then(|| desired.clone());
-        if !self.enabled && write.is_none() {
+        if !self.wants(message) && write.is_none() {
             self.shadows.remove(&key);
             return Plan { write };
         }

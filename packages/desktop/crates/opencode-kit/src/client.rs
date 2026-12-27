@@ -619,18 +619,11 @@ impl Server {
         self.write("POST", &format!("/api/session/{session}/background"), None).await.map(|_| ())
     }
 
-    /// One stateless generation (`POST /api/experimental/generate/text`): `prompt` answered by
-    /// `model` (`(provider, id)`), or by the server's default model. Waits up to 90 s, as a
-    /// long reply's translation can take.
-    pub async fn generate_text(&self, prompt: &str, model: Option<(&str, &str)>) -> Result<String, WireError> {
+    /// One stateless generation (`POST /api/experimental/generate/text`) by `model` (`(provider, id)`); waits up to 90 s.
+    pub async fn generate_text(&self, prompt: &str, model: (&str, &str)) -> Result<String, WireError> {
         let path = "/api/experimental/generate/text";
-        let mut body = serde_json::json!({ "prompt": prompt });
-        if let Some((provider, id)) = model {
-            body["model"] = serde_json::json!({ "providerID": provider, "id": id });
-        }
-        let result = self.write_within("POST", path, Some(body), Duration::from_secs(90)).await?;
-        result["data"]["text"].as_str().map(str::to_owned)
-            .ok_or_else(|| WireError::new("POST", path, WireKind::Shape("no text in the reply".into())))
+        let body = serde_json::json!({ "prompt": prompt, "model": { "providerID": model.0, "id": model.1 } });
+        self.write_within("POST", path, Some(body), Duration::from_secs(90)).await?["data"]["text"].as_str().map(str::to_owned).ok_or_else(|| WireError::new("POST", path, WireKind::Shape("no text in the reply".into())))
     }
 
     pub async fn scratch(&self) -> Result<String, WireError> {

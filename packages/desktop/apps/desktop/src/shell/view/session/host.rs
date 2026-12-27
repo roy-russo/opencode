@@ -722,9 +722,11 @@ impl session_view::TimelineHost for App {
         state::turn_tail_extra_version(self, session)
     }
     fn message_footer(&self, p: &palette::Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<rune::El> {
-        plugin_host::message_footer_slots(self, p, info)
+        let mut slots = plugin_host::message_footer_slots(self, p, info);
+        slots.push(crate::surfaces::reading::footer(self, p, info));
+        slots
     }
     fn message_footer_version(&self) -> u64 {
-        plugin_host::message_footer_version(self)
+        crate::surfaces::reading::footer_version(self, plugin_host::message_footer_version(self))
     }
 }
